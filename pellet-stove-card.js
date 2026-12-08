@@ -7,7 +7,7 @@
  * Fonctionne avec n'importe quelle entité « climate ».
  */
 
-const CARD_VERSION = "1.7.0";
+const CARD_VERSION = "1.8.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -67,6 +67,14 @@ const DEFAULTS = {
   temp_step: 0, // 0 = automatique (attribut target_temp_step, sinon 0,5)
   show_controls: true,
   power_name: "", // titre du bloc de puissance (défaut : « Puissance maximale autorisée », le poêle modulant variant de 1 jusqu'à cette valeur)
+  runtime_today_entity: "", // durée de marche aujourd'hui (history_stats, en heures)
+  runtime_bag_entity: "", // durée de marche depuis le dernier sac (history_stats, en heures)
+  consumption_entity: "", // consommation moyenne (kg/h) ; à défaut, calculée avec bag_kg / runtime_prev_bag_entity
+  runtime_prev_bag_entity: "", // heures de marche avec le sac précédent (input_number)
+  relaunch_entity: "", // input_number : relance du poêle si la maison passe sous ce seuil
+  relaunch_temp_entity: "", // température surveillée pour la relance (ex. sensor.maison_air_temperature)
+  absence_entity: "", // input_boolean d'absence : affiche « Absent » sur la carte
+  embedded: false, // sans cadre ni fond (pour la carte chauffage-maison-card)
   show_chips: true, // pastilles préréglage / ventilation sous le dessin (la ventilation est masquée si le réglage de puissance est affiché)
 };
 
@@ -105,6 +113,8 @@ const STATUS_FR = {
   "cool": ["Refroidissement", "warn"], "cooling": ["Refroidissement", "warn"], "cooling down": ["Refroidissement", "warn"], "cool fluid": ["Refroidissement", "warn"],
   "fan": ["Ventilation", "ok"], "fan only": ["Ventilation", "ok"], "ventilation": ["Ventilation", "ok"],
   "error": ["Erreur", "err"], "fault": ["Défaut", "err"], "alarm": ["Alarme", "err"], "alert": ["Alerte", "err"], "failure": ["Panne", "err"], "no pellet": ["Plus de granulés", "err"], "out of pellets": ["Plus de granulés", "err"],
+  "travail": ["En chauffe", "fire"], "allumage": ["Allumage", "fire"], "flamme lumiere": ["Flamme allumée", "fire"], "nettoyage creuset": ["Nettoyage du creuset", "warn"],
+  "alarme": ["Alarme", "err"], "mem d'alarme": ["Alarme en mémoire", "warn"], "mem d alarme": ["Alarme en mémoire", "warn"],
   "chimney alarm": ["Alarme conduit", "err"], "unavailable": ["Indisponible", "off"], "unknown": ["Inconnu", "off"],
 };
 const normStatus = (v) => String(v ?? "").trim().toLowerCase().replace(/\./g, "").replace(/[_\-]+/g, " ").replace(/\s+/g, " ");
@@ -204,12 +214,13 @@ class PelletStoveCard extends HTMLElement {
     this._hass = hass;
     if (!this._config) return;
     const infos = this._infos().map((i) => i.entity);
-    const ids = [this._config.entity, this._config.pellet_entity, this._config.bag_counter_entity, this._config.status_entity, this._config.power_entity, this._config.power_real_entity, ...infos].filter(Boolean);
+    const ids = [this._config.entity, this._config.pellet_entity, this._config.bag_counter_entity, this._config.status_entity, this._config.power_entity, this._config.power_real_entity, this._config.runtime_today_entity, this._config.runtime_bag_entity, this._config.consumption_entity, this._config.runtime_prev_bag_entity, this._config.relaunch_entity, this._config.relaunch_temp_entity, this._config.absence_entity, ...infos].filter(Boolean);
     const sig = ids.map((e) => {
       const s = hass.states[e];
       return s ? s.state + "|" + JSON.stringify([s.attributes.hvac_action, s.attributes.temperature, s.attributes.current_temperature]) : "x";
     }).join(";") + "#" + (this._isDark() ? "d" : "l") + "#" + this._pending;
     if (sig !== this._sig) {
+      if (this._dragging) return; // on ne redessine pas pendant le glissement du curseur
       this._sig = sig;
       this._render();
     }
@@ -235,6 +246,17 @@ class PelletStoveCard extends HTMLElement {
   _fmt(n, digits = 1) {
     const lang = (this._hass && this._hass.locale && this._hass.locale.language) || "fr";
     return new Intl.NumberFormat(lang, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(Number(n));
+  }
+
+  _hm(hours) {
+    if (!isNum(hours)) return "—";
+    const m = Math.round(Number(hours) * 60);
+    return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
+  }
+
+  _val(eid) {
+    const s = eid && this._hass.states[eid];
+    return s && !bad(s) && isNum(s.state) ? Number(s.state) : null;
   }
 
   _unit() {
@@ -411,6 +433,39 @@ class PelletStoveCard extends HTMLElement {
         <div class="lvls">${btns.join("")}</div></div>`;
     }
 
+    // Temps de marche et consommation
+    let runHtml = "";
+    if (c.runtime_today_entity || c.runtime_bag_entity) {
+      const kg = Number(c.bag_kg) > 0 ? Number(c.bag_kg) : 15;
+      const today = this._val(c.runtime_today_entity), sinceBag = this._val(c.runtime_bag_entity);
+      let rate = this._val(c.consumption_entity);
+      const prev = this._val(c.runtime_prev_bag_entity);
+      if (rate === null && prev) rate = kg / prev;
+      const burnt = rate !== null && sinceBag !== null ? rate * sinceBag : null;
+      const left = burnt !== null ? Math.max(0, kg - burnt) : null;
+      const cell = (eid, lbl, v, sub) => `<button class="rc" ${eid ? `data-more="${esc(eid)}"` : "disabled"}><span class="lbl">${lbl}</span><b>${v}</b>${sub ? `<span class="bgs">${sub}</span>` : ""}</button>`;
+      runHtml = `<div class="run"><div class="tl"><ha-icon icon="mdi:timer-outline"></ha-icon><span class="tn">Temps de marche</span></div><div class="rg">
+        ${c.runtime_today_entity ? cell(c.runtime_today_entity, "Aujourd'hui", esc(this._hm(today))) : ""}
+        ${c.runtime_bag_entity ? cell(c.runtime_bag_entity, "Depuis le dernier sac", esc(this._hm(sinceBag)), burnt !== null ? `≈ ${esc(this._fmt(burnt, 1))} kg brûlés · reste ≈ ${esc(this._fmt(left, 1))} kg` : "") : ""}
+        ${cell(c.consumption_entity || c.runtime_prev_bag_entity || "", "Consommation", rate === null ? "—" : esc(this._fmt(rate, 2)) + " kg/h", rate === null ? "connue après le prochain sac" : prev ? `sac précédent : ${esc(this._hm(prev))}` : "")}
+      </div></div>`;
+    }
+    let relHtml = "";
+    if (c.relaunch_entity) {
+      const rs = h.states[c.relaunch_entity];
+      if (rs) {
+        const a = rs.attributes, v = this._relPending ?? Number(rs.state);
+        const tv = this._val(c.relaunch_temp_entity);
+        const ts = c.relaunch_temp_entity && h.states[c.relaunch_temp_entity];
+        const under = tv !== null && tv < v;
+        relHtml = `<div class="rel"><div class="pwh"><span class="tl"><ha-icon icon="mdi:fire-alert"></ha-icon><span class="tn">Relance si la maison passe sous</span></span>
+          <b class="pwv" data-relv>${esc(this._fmt(v, 1))} ${esc(this._unit())}</b></div>
+          <input type="range" min="${esc(a.min ?? 12)}" max="${esc(a.max ?? 20)}" step="${esc(a.step ?? 0.5)}" value="${esc(v)}" data-rel>
+          ${tv !== null ? `<button class="pwreal ${under ? "cold" : ""}" data-more="${esc(c.relaunch_temp_entity)}"><ha-icon icon="mdi:home-thermometer-outline"></ha-icon>${esc((ts && ts.attributes.friendly_name) || "Maison")} : <b>${esc(this._fmt(tv, 1))} ${esc(this._unit())}</b>${under ? " · sous le seuil" : ""}</button>` : ""}</div>`;
+      }
+    }
+    const away = c.absence_entity && h.states[c.absence_entity] && h.states[c.absence_entity].state === "on";
+
     const bgMode = c.image && c.image_mode !== "replace";
     const photo = c.image_mode === "replace" && c.image && !/^\s*(javascript|vbscript|data:text)/i.test(String(c.image)) && this._imgFailed !== c.image;
     const bgLayer = c.image && bgMode && !/^\s*(javascript|vbscript|data:text)/i.test(String(c.image)) && this._imgFailed !== c.image
@@ -516,6 +571,15 @@ class PelletStoveCard extends HTMLElement {
         .bga:hover { border-color:var(--sv-ok); } .bga.done { color:var(--sv-ok); border-color:var(--sv-ok); }
         .bgc { display:flex; flex-direction:column; gap:.5em; font-size:.85em; } .bgb { display:flex; gap:.5em; } .bgb button { flex:1; }
         .bgy { color:var(--sv-ok); border-color:var(--sv-ok); }
+        .run, .rel { display:flex; flex-direction:column; gap:.55em; padding:.7em .85em; border-radius:1em; background:var(--sv-glass); border:1px solid var(--sv-glass-b); }
+        .rg { display:grid; grid-template-columns:repeat(auto-fit,minmax(7.5em,1fr)); gap:.5em; }
+        .rc { display:flex; flex-direction:column; gap:.2em; padding:.5em .6em; border-radius:.8em; background:var(--sv-fill); border:1px solid var(--sv-fill-b); min-width:0; }
+        .rc b { font-size:1.15em; font-variant-numeric:tabular-nums; } .rc .lbl { font-size:.66em; }
+        .rel input[type=range] { width:100%; accent-color:var(--sv-fire); margin:0; }
+        .pwreal.cold b, .pwreal.cold { color:var(--sv-warn); }
+        .away { display:inline-flex; align-items:center; gap:.3em; margin-left:.4em; padding:.1em .55em; border-radius:2em; font-size:.85em; color:#fff; background:#6d7bd6; }
+        .away ha-icon { --mdc-icon-size:1em; }
+        ha-card.emb { background:transparent; border:0; box-shadow:none; border-radius:0; padding:4px; }
         .pellet.err .pv { color:var(--sv-err); } .pellet.warn .pv { color:var(--sv-warn); }
         /* flamme */
         .fl { transform-box:fill-box; transform-origin:50% 100%; animation:sv-flick 1.4s ease-in-out infinite; }
@@ -526,9 +590,9 @@ class PelletStoveCard extends HTMLElement {
         @media (prefers-reduced-motion: reduce) { .fl, .glowpulse, .led { animation:none; } }
         @container (max-width:300px) { .panel { grid-template-columns:1fr; } }
       </style>
-      <ha-card class="${dark ? "dark" : "light"}" style="${gvStyle(this._config, dark)}">
+      <ha-card class="${dark ? "dark" : "light"}${c.embedded ? " emb" : ""}" style="${gvStyle(this._config, dark)}">
         <div class="head">
-          <div class="title"><b>${esc(name)}</b><span class="state ${ss.key}">${esc(ss.label)}</span></div>
+          <div class="title"><b>${esc(name)}</b><span class="state ${ss.key}">${esc(ss.label)}${away ? `<span class="away"><ha-icon icon="mdi:home-export-outline"></ha-icon>Absent</span>` : ""}</span></div>
           ${c.show_controls && !ss.unknown ? `<button class="power ${ss.on ? "on" : ""}" data-action="power" title="${ss.on ? "Éteindre" : "Allumer"}"><ha-icon icon="mdi:power"></ha-icon></button>` : ""}
         </div>
         <div class="panel ${ss.flame ? "fire" : ""}">
@@ -548,6 +612,8 @@ class PelletStoveCard extends HTMLElement {
         ${powerHtml}
         ${pellet}
         ${bagHtml}
+        ${runHtml}
+        ${relHtml}
         ${tiles ? `<div class="tiles">${tiles}</div>` : ""}
       </ha-card>`;
 
@@ -555,6 +621,18 @@ class PelletStoveCard extends HTMLElement {
     root.querySelectorAll("[data-more]").forEach((el) => el.addEventListener("click", () => this._more(el.dataset.more)));
     root.querySelectorAll("[data-bag]").forEach((el) => el.addEventListener("click", () => this._bag(el.dataset.bag)));
     root.querySelectorAll("[data-level]").forEach((el) => el.addEventListener("click", () => this._setLevel(Number(el.dataset.level))));
+    const rel = root.querySelector("[data-rel]");
+    if (rel) {
+      const out = root.querySelector("[data-relv]");
+      rel.addEventListener("pointerdown", () => { this._dragging = true; });
+      rel.addEventListener("input", () => { out.textContent = `${this._fmt(rel.value, 1)} ${this._unit()}`; });
+      rel.addEventListener("change", () => {
+        this._dragging = false; this._relPending = Number(rel.value);
+        this._hass.callService(c.relaunch_entity.split(".")[0] === "number" ? "number" : "input_number", "set_value", { entity_id: c.relaunch_entity, value: Number(rel.value) });
+        clearTimeout(this._relTimer);
+        this._relTimer = setTimeout(() => { this._relPending = null; this._sig = ""; this._render(); }, 3000);
+      });
+    }
     root.querySelectorAll("img.bgimg").forEach((im) => im.addEventListener("error", () => { this._imgFailed = c.image; this._sig = ""; this._render(); }));
     root.querySelectorAll("[data-action]").forEach((el) => el.addEventListener("click", () => {
       const a = el.dataset.action;
@@ -590,6 +668,8 @@ const LABELS = { ...GV_LABELS,
   status_entity: "Entité du statut (traduit en français)", power_entity: "Puissance (input_number / number)", power_real_entity: "Lecture de la puissance réelle (facultatif)", power_min: "Puissance minimale", power_max: "Puissance maximale",
   image_mode: "Affichage de la photo", image_on: "Image du poêle allumé (ex. /local/poele_anime.webp)", image_off: "Image du poêle éteint (ex. /local/poele_eteint.png)", image_loading: "Image pendant le chargement des granulés (ex. /local/poele_chargement.webp)", image_cleaning: "Image pendant le nettoyage final (ex. /local/poele_nettoyage.webp)", image_opacity: "Opacité de la photo de fond",
   temp_step: "Pas de la consigne (0 = automatique)", show_controls: "Afficher les boutons (marche/arrêt, consigne)", show_chips: "Afficher les pastilles préréglage / ventilation", power_name: "Titre du bloc de puissance (facultatif)", theme: "Thème",
+  runtime_today_entity: "Temps de marche aujourd'hui (h)", runtime_bag_entity: "Temps de marche depuis le dernier sac (h)", consumption_entity: "Consommation moyenne (kg/h, facultatif)", runtime_prev_bag_entity: "Heures de marche du sac précédent",
+  relaunch_entity: "Seuil de relance (input_number)", relaunch_temp_entity: "Température surveillée pour la relance", absence_entity: "Absence (input_boolean)", embedded: "Sans cadre (intégrée dans une autre carte)",
 };
 
 class PelletStoveCardEditor extends HTMLElement {
@@ -609,7 +689,7 @@ class PelletStoveCardEditor extends HTMLElement {
 
   _emit() {
     const cfg = { ...this._config };
-    ["status_entity", "power_name", "power_entity", "power_real_entity", "pellet_entity", "bag_button_entity", "bag_counter_entity", "image", "image_on", "image_off", "image_loading", "image_cleaning"].forEach((k) => { if (cfg[k] === "" || cfg[k] == null) delete cfg[k]; });
+    ["runtime_today_entity", "runtime_bag_entity", "consumption_entity", "runtime_prev_bag_entity", "relaunch_entity", "relaunch_temp_entity", "absence_entity", "status_entity", "power_name", "power_entity", "power_real_entity", "pellet_entity", "bag_button_entity", "bag_counter_entity", "image", "image_on", "image_off", "image_loading", "image_cleaning"].forEach((k) => { if (cfg[k] === "" || cfg[k] == null) delete cfg[k]; });
     cfg.info_entities = (cfg.info_entities || []).filter((i) => i && i.entity).map((i) => {
       const o = { entity: i.entity };
       if (i.name) o.name = i.name;
@@ -645,6 +725,15 @@ class PelletStoveCardEditor extends HTMLElement {
         { name: "bag_kg", selector: { number: { min: 1, max: 100, mode: "box" } } },
       ] },
       { name: "status_entity", selector: { entity: {} } },
+      { type: "grid", name: "", schema: [
+        { name: "runtime_today_entity", selector: { entity: { domain: "sensor" } } },
+        { name: "runtime_bag_entity", selector: { entity: { domain: "sensor" } } },
+        { name: "consumption_entity", selector: { entity: { domain: "sensor" } } },
+        { name: "runtime_prev_bag_entity", selector: { entity: { domain: ["input_number", "number", "sensor"] } } },
+        { name: "relaunch_entity", selector: { entity: { domain: ["input_number", "number"] } } },
+        { name: "relaunch_temp_entity", selector: { entity: { domain: "sensor" } } },
+      ] },
+      { name: "absence_entity", selector: { entity: { domain: "input_boolean" } } },
       { name: "power_entity", selector: { entity: { domain: ["input_number", "number"] } } },
       { name: "power_name", selector: { text: {} } },
       { name: "power_real_entity", selector: { entity: {} } },
@@ -672,6 +761,7 @@ class PelletStoveCardEditor extends HTMLElement {
       ] },
       { name: "show_controls", selector: { boolean: {} } },
       { name: "show_chips", selector: { boolean: {} } },
+      { name: "embedded", selector: { boolean: {} } },
     ];
     this._form(top, (c) => c, (c, v) => { const keep = c.info_entities; Object.assign(c, v); c.info_entities = keep; }, this);
     const t = document.createElement("h3"); t.textContent = "Capteurs affichés (renommables)"; this.appendChild(t);

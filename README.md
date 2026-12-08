@@ -121,3 +121,16 @@ image_cleaning: /local/poele_nettoyage.webp   # braises qui s'éteignent, cendre
 ```
 
 Par défaut, l'image s'affiche sur « NETTOYAGE FINAL », « cleaning final » et équivalents.
+
+## Temps de marche, consommation, relance et absence (v1.8.0)
+```yaml
+runtime_today_entity: sensor.poele_en_marche_aujourd_hui            # history_stats, en heures
+runtime_bag_entity: sensor.poele_en_marche_depuis_le_dernier_sac    # history_stats, en heures
+consumption_entity: sensor.poele_consommation_moyenne               # kg/h (facultatif)
+runtime_prev_bag_entity: input_number.poele_heures_sac_precedent    # sinon kg/h = bag_kg / heures du sac précédent
+relaunch_entity: input_number.poele_seuil_temp_relance              # curseur « Relance si la maison passe sous »
+relaunch_temp_entity: sensor.maison_air_temperature
+absence_entity: input_boolean.chauffage_absence                     # pastille « Absent »
+embedded: false                                                     # true : sans cadre (vue chauffage-maison-card)
+```
+Le bloc « Temps de marche » affiche aujourd'hui, depuis le dernier sac (avec une estimation des kg brûlés et restants) et la consommation moyenne.
